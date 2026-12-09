@@ -7,19 +7,48 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Nwflower/reims-go/internal/config"
 	"github.com/Nwflower/reims-go/internal/driver"
 	"github.com/Nwflower/reims-go/internal/i18n"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-func (a *App) beginVMStart() error {
+func (a *App) beginVMStart() (func(), error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.beginVMStartLocked()
+}
+
+func (a *App) beginVMCreate() (context.Context, func(), error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	release, err := a.beginVMStartLocked()
+	if err != nil {
+		return nil, nil, err
+	}
+	// Register before unlocking so quit can cancel even a create still in validation.
+	if a.vmCreateCtx == nil {
+		a.vmCreateCtx, a.cancelVMCreates = context.WithCancel(a.baseCtx())
+	}
+	return a.vmCreateCtx, release, nil
+}
+
+func (a *App) beginVMStartLocked() (func(), error) {
 	if a.quitMode != "" || a.allowQuit {
-		return errors.New(i18n.T(a.cfg.Locale, "quitInProgress"))
+		return nil, errors.New(i18n.T(a.cfg.Locale, "quitInProgress"))
+	}
+	if err := a.requireWritableDataRootLocked(); err != nil {
+		return nil, err
+	}
+	release, err := config.LockForUse(a.cfg.Locale)
+	if err != nil {
+		return nil, err
 	}
 	a.vmStarts.Add(1)
-	return nil
+	return func() {
+		release()
+		a.vmStarts.Done()
+	}, nil
 }
 
 // QuitApp exits the desktop app and leaves its guests running.
@@ -34,9 +63,18 @@ func (a *App) ForceQuitApp() error {
 
 func (a *App) quitApp(force bool) error {
 	a.mu.Lock()
+	if a.migratingData {
+		err := a.requireWritableDataRootLocked()
+		a.mu.Unlock()
+		return err
+	}
 	if a.allowQuit || a.quitMode != "" {
 		a.mu.Unlock()
 		return nil
+	}
+	if a.cancelVMCreates != nil {
+		a.cancelVMCreates()
+		a.vmCreateCtx, a.cancelVMCreates = nil, nil
 	}
 	if force {
 		a.quitMode = "force"

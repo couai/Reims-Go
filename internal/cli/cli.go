@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/Nwflower/reims-go/internal/config"
 	"github.com/Nwflower/reims-go/internal/dataroot"
@@ -56,9 +57,29 @@ func run(args []string) (i18n.Locale, error) {
 		return i18n.Detect(), err
 	}
 
+	rest := fs.Args()
+	usage := len(rest) == 0 || *helpFlag || *hFlag
+	loc := i18n.EffectiveLocale(i18n.ParsePreference(*langFlag))
+	safeRead := usage || readOnlySafeCommand(rest[0]) && rest[0] != "doctor"
+	var root dataroot.Status
+	var release func()
+	var err error
 	cfgPath := ""
 	if *dataRootFlag != "" {
 		cfgPath = filepath.Join(*dataRootFlag, "reims-go.json")
+		if !safeRead {
+			root, release, err = dataroot.OpenForUse(*dataRootFlag, version.Version, loc)
+		}
+	} else {
+		// Lock before reading the pointer so the command cannot write to a stale location.
+		release, err = config.LockForUse(loc)
+	}
+	if err != nil && !safeRead {
+		return loc, err
+	}
+	if release != nil {
+		release = sync.OnceFunc(release)
+		defer release()
 	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -72,7 +93,9 @@ func run(args []string) (i18n.Locale, error) {
 		URL:     cfg.GitHubMirrorURL,
 	})
 	// Same check and upgrade the GUI runs on startup (internal/dataroot).
-	root := dataroot.Open(cfg.DataRoot, version.Version)
+	if *dataRootFlag == "" && release != nil {
+		root = dataroot.Open(cfg.DataRoot, version.Version)
+	}
 	// Load enabled static language packs from <DataRoot>/plugins before resolving
 	// effective locale so "auto" and custom --lang tags (e.g. ja-JP, zh-TW) work in CLI.
 	plugin.LoadStaticLocalePacks(cfg.DataRoot)
@@ -80,11 +103,10 @@ func run(args []string) (i18n.Locale, error) {
 	if *langFlag != "" {
 		cfg.Locale = i18n.ParsePreference(*langFlag)
 	}
-	loc := i18n.EffectiveLocale(cfg.Locale)
+	loc = i18n.EffectiveLocale(cfg.Locale)
 	cfg.Locale = loc
 
-	rest := fs.Args()
-	if len(rest) == 0 || *helpFlag || *hFlag {
+	if usage {
 		printUsage(loc)
 		return loc, nil
 	}
@@ -104,6 +126,10 @@ func run(args []string) (i18n.Locale, error) {
 	case "installer":
 		return loc, cmdInstaller(cfg, loc, rest[1:])
 	case "plugin":
+		if len(rest) > 1 && rest[1] == "connect" {
+			// The long-lived stdio bridge runs subsequent operations in the desktop.
+			release()
+		}
 		return loc, cmdPlugin(cfg, loc, rest[1:])
 	case "host":
 		return loc, cmdHost(cfg, rest[1:])

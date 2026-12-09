@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"github.com/Nwflower/reims-go/internal/config"
 	"github.com/Nwflower/reims-go/internal/driver"
 	"github.com/Nwflower/reims-go/internal/i18n"
+	"github.com/Nwflower/reims-go/internal/macos/guest"
+	"github.com/Nwflower/reims-go/internal/macos/reims"
 )
 
 func TestStopListedVMs(t *testing.T) {
@@ -77,11 +81,12 @@ func TestStopListedVMs(t *testing.T) {
 
 func TestQuitAppLeavesVMsRunning(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a := &App{lastVMs: []driver.VMListItem{{Name: "one", State: "running"}}}
-		if err := a.beginVMStart(); err != nil {
+		a := &App{cfg: config.Default(), lastVMs: []driver.VMListItem{{Name: "one", State: "running"}}}
+		release, err := a.beginVMStart()
+		if err != nil {
 			t.Fatal(err)
 		}
-		defer a.vmStarts.Done()
+		defer release()
 		done := make(chan struct{})
 		go func() {
 			a.QuitApp()
@@ -99,9 +104,103 @@ func TestQuitAppLeavesVMsRunning(t *testing.T) {
 	})
 }
 
+type pendingCreateDriver struct {
+	*appSecondDriver
+	started  chan struct{}
+	canceled chan struct{}
+	finish   chan struct{}
+}
+
+func (d *pendingCreateDriver) Create(ctx context.Context, _ driver.CreateRequest, _, _ io.Writer) error {
+	close(d.started)
+	<-ctx.Done()
+	close(d.canceled)
+	<-d.finish
+	return ctx.Err()
+}
+
+func TestForceQuitCancelsDriverCreateBeforeWaiting(t *testing.T) {
+	for _, id := range []string{"test-driver", guest.AppleDriverID()} {
+		t.Run(id, func(t *testing.T) {
+			t.Setenv("REIMS_GO_LOCATION_FILE", filepath.Join(t.TempDir(), "location.json"))
+			newTestTasks(t)
+			synctest.Test(t, func(t *testing.T) {
+				drv := &pendingCreateDriver{
+					appSecondDriver: &appSecondDriver{id: id},
+					started:         make(chan struct{}), canceled: make(chan struct{}), finish: make(chan struct{}),
+				}
+				a := newDisplayTestApp(t, drv)
+				create := make(chan error, 1)
+				go func() { create <- a.CreateVMWithDriver(driver.CreateRequest{DriverID: id, Name: "guest"}) }()
+				<-drv.started
+				quit := make(chan error, 1)
+				go func() { quit <- a.ForceQuitApp() }()
+				<-drv.canceled
+				if release, err := config.LockForMigration(i18n.EnUS); err == nil {
+					release()
+					t.Error("migration overlapped driver cleanup")
+				}
+				synctest.Wait()
+				if a.allowQuit {
+					t.Error("force quit completed before driver cleanup")
+				}
+				close(drv.finish)
+				if err := <-create; !errors.Is(err, context.Canceled) {
+					t.Fatalf("driver create after quit: %v", err)
+				}
+				if err := <-quit; err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+func TestForceQuitCancelsCreateWaitingForInstaller(t *testing.T) {
+	t.Setenv("REIMS_GO_LOCATION_FILE", filepath.Join(t.TempDir(), "location.json"))
+	newTestCoordinator(t)
+	newTestTasks(t)
+	a, _ := newDisplayCtlApp(t, displayCtlFixture{}, false)
+	const version = "26.7.3"
+	run, _ := installerDownloads.acquireOrJoin("offline", version, "existing-download", "installer-download")
+	defer installerDownloads.complete(run, nil, context.Canceled)
+	waiting := make(chan struct{})
+	notify := sync.OnceFunc(func() { close(waiting) })
+	tasks.emit = func(task Task) {
+		if task.Kind == "vm-create" && task.Status == TaskRunning && task.InstallerVersion == version {
+			notify()
+		}
+	}
+	create := make(chan error, 1)
+	go func() {
+		create <- a.CreateVM(reims.CreateOpts{Name: "guest", CPUs: 1, SourceMode: "offline", MacOS: version})
+	}()
+	select {
+	case <-waiting:
+	case err := <-create:
+		t.Fatalf("create returned before joining download: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("create did not join installer download")
+	}
+	quit := make(chan error, 1)
+	go func() { quit <- a.ForceQuitApp() }()
+	select {
+	case err := <-create:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("create after quit: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("force quit did not cancel installer wait")
+	}
+	if err := <-quit; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestForceQuitAppWaitsForStartsAndCanRetry(t *testing.T) {
 	a := &App{cfg: &config.Config{DataRoot: t.TempDir(), Locale: i18n.EnUS}}
-	if err := a.beginVMStart(); err != nil {
+	release, err := a.beginVMStart()
+	if err != nil {
 		t.Fatal(err)
 	}
 	quit := make(chan error, 1)
@@ -141,7 +240,7 @@ func TestForceQuitAppWaitsForStartsAndCanRetry(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	a.vmStarts.Done()
+	release()
 	if err := <-quit; err == nil || a.allowQuit || a.quitMode != "" {
 		t.Fatalf("failed shutdown: err=%v allowQuit=%v mode=%q", err, a.allowQuit, a.quitMode)
 	}
