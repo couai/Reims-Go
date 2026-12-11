@@ -1,13 +1,10 @@
 package app
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,11 +36,11 @@ type pluginDownload struct {
 	cancel   context.CancelFunc
 }
 
-var pluginDownloads = struct {
+type pluginDownloadStore struct {
 	mu  sync.Mutex
 	seq int
 	m   map[string]*pluginDownload
-}{m: map[string]*pluginDownload{}}
+}
 
 type downloadNotifier func(method string, params any)
 
@@ -65,7 +62,7 @@ func (a *App) downloadHostHandlers(mgr *plugin.Manager, pluginID string) map[str
 			return a.startPluginDownload(ctx, mgr, broker, mgr.Registry(), notify, pluginID, roots, raw)
 		}),
 		"host/download.cancel": a.hostAPISvc().hostMethod(mgr, pluginID, "host/download.cancel", func(_ context.Context, raw json.RawMessage) (any, error) {
-			return cancelPluginDownload(mgr, pluginID, raw)
+			return a.cancelPluginDownload(mgr, pluginID, raw)
 		}),
 	}
 }
@@ -91,95 +88,23 @@ func downloadRoots(mgr *plugin.Manager, pluginID, dataRoot string) []string {
 }
 
 func isHex64(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for _, r := range s {
-		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
-			return false
-		}
-	}
-	return true
-}
-
-// rejectInternalHost fails for hosts that resolve to this machine or a
-// private network, so a redirect cannot reach services behind the firewall.
-func rejectInternalHost(host string) error {
-	check := func(ip net.IP) error {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-			return fmt.Errorf("redirect to the internal address %s is not allowed", ip)
-		}
-		return nil
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return check(ip)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return fmt.Errorf("resolve redirect host %q: %w", host, err)
-	}
-	for _, ip := range ips {
-		if err := check(ip.IP); err != nil {
-			return err
-		}
-	}
-	return nil
+	return fetch.IsSHA256Hex(s)
 }
 
 // safeDownloadClient follows at most ten redirects, never from HTTPS to plain
-// HTTP, and, unless allowLoopbackInternal is true and the first URL was
-// loopback, never to an internal address. connectTimeout > 0 tightens
-// dial/TLS/header timeouts for fast mirror failover.
-func safeDownloadClient(initial string, connectTimeout time.Duration, allowLoopbackInternal bool) *http.Client {
-	tr := netproxy.NewTransport()
-	if connectTimeout > 0 {
-		tr.DialContext = (&net.Dialer{
-			Timeout:   connectTimeout,
-			KeepAlive: 30 * time.Second,
-		}).DialContext
-		tr.TLSHandshakeTimeout = connectTimeout
-		if connectTimeout < tr.ResponseHeaderTimeout {
-			tr.ResponseHeaderTimeout = connectTimeout * 2
-		}
+// HTTP, and enforces public IP validation at both redirect and dial time.
+// When allowedLoopback is non-nil, only that pinned loopback endpoint may be
+// dialed; allowLoopbackRedirect permits redirects only within that same pinned
+// loopback endpoint (false for undeclared custom mirrors).
+func safeDownloadClient(initial string, connectTimeout time.Duration, allowLoopbackRedirect bool, allowedLoopback *netproxy.LoopbackEndpoint) *http.Client {
+	if allowedLoopback == nil && strings.TrimSpace(initial) != "" {
+		allowedLoopback, _ = netproxy.ResolveLoopbackEndpoint(context.Background(), initial, nil)
 	}
-	client := &http.Client{Transport: netproxy.WrapRoundTripper(tr)}
-	allowInternal := false
-	if allowLoopbackInternal {
-		if u, err := parseURLHost(initial); err == nil {
-			allowInternal = plugin.IsLoopbackHost(u)
-		}
+	tr := netproxy.SafeTransport(connectTimeout, allowedLoopback)
+	return &http.Client{
+		Transport:     netproxy.WrapRoundTripper(tr),
+		CheckRedirect: netproxy.RedirectPolicy(downloadMaxRedirects, allowLoopbackRedirect, allowedLoopback),
 	}
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= downloadMaxRedirects {
-			return errors.New("too many redirects")
-		}
-		if req.URL.User != nil {
-			return errors.New("redirect with user info is not allowed")
-		}
-		if req.URL.Scheme != "https" && req.URL.Scheme != "http" {
-			return fmt.Errorf("redirect to scheme %q is not allowed", req.URL.Scheme)
-		}
-		if prev := via[len(via)-1]; prev.URL.Scheme == "https" && req.URL.Scheme != "https" {
-			return errors.New("redirect from HTTPS to plain HTTP is not allowed")
-		}
-		if !allowInternal {
-			if err := rejectInternalHost(req.URL.Hostname()); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	return client
-}
-
-func parseURLHost(raw string) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, raw, nil)
-	if err != nil {
-		return "", err
-	}
-	return req.URL.Hostname(), nil
 }
 
 // resolveExpectedSum reads a SHA-256 from a checksum document: a sums file
@@ -197,23 +122,7 @@ func resolveExpectedSum(ctx context.Context, client *http.Client, sumsURL, name 
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("download checksum: HTTP %d", resp.StatusCode)
 	}
-	sc := bufio.NewScanner(io.LimitReader(resp.Body, 1<<20))
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) == 0 || !isHex64(fields[0]) {
-			continue
-		}
-		switch {
-		case len(fields) == 1 && name == "":
-			return strings.ToLower(fields[0]), nil
-		case len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == name:
-			return strings.ToLower(fields[0]), nil
-		}
-	}
-	if name == "" {
-		return "", errors.New("the checksum document holds no SHA-256")
-	}
-	return "", fmt.Errorf("the checksum document has no entry for %s", name)
+	return fetch.ParseChecksumDoc(resp.Body, name)
 }
 
 type downloadEvent struct {
@@ -233,12 +142,20 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 	if err != nil {
 		return nil, err
 	}
+	if kernel == nil && broker != nil {
+		// Direct test callers bypass hostMethod's AuthorizeAll; charge one
+		// rate-limit token up front before DNS lookups or confirmation prompts.
+		if err := broker.AuthorizeAll(pluginID, "host/download.start", nil); err != nil {
+			return nil, err
+		}
+	}
 	want := strings.ToLower(strings.TrimSpace(req.SHA256))
 	if want != "" && !isHex64(want) {
 		return nil, errors.New("sha256 must be 64 hex digits")
 	}
 	usedCustomMirror := false
-	if err := broker.AuthorizeNetOrigin(pluginID, req.URL); err != nil {
+	var fileLoopback *netproxy.LoopbackEndpoint
+	if err := broker.CheckNetOrigin(pluginID, req.URL); err != nil {
 		if !req.AllowCustomMirror || !errors.Is(err, plugin.ErrNetOriginNotDeclared) {
 			return nil, err
 		}
@@ -253,10 +170,13 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 			broker.Audit(pluginID, "DENY", "custom mirror URL with user info")
 			return nil, errors.New("URLs with user info are not allowed")
 		}
-		if !plugin.IsLoopbackHost(parsed.Hostname()) {
-			if hostErr := rejectInternalHost(parsed.Hostname()); hostErr != nil {
-				return nil, hostErr
+		if plugin.IsLoopbackHost(parsed.Hostname()) {
+			fileLoopback, err = netproxy.ResolveLoopbackEndpoint(reqCtx, req.URL, nil)
+			if err != nil {
+				return nil, err
 			}
+		} else if hostErr := netproxy.RejectInternalHost(reqCtx, parsed.Hostname(), nil); hostErr != nil {
+			return nil, hostErr
 		}
 		origin := parsed.Scheme + "://" + parsed.Host
 		loc := a.computerUseLocale()
@@ -278,9 +198,19 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 		}
 		broker.Audit(pluginID, "DOWNLOAD_MIRROR_APPROVED", origin)
 		usedCustomMirror = true
+	} else {
+		fileLoopback, err = netproxy.ResolveLoopbackEndpoint(reqCtx, req.URL, nil)
+		if err != nil {
+			return nil, err
+		}
 	}
+	var checksumLoopback *netproxy.LoopbackEndpoint
 	if strings.TrimSpace(req.SHA256URL) != "" {
-		if err := broker.AuthorizeNetOrigin(pluginID, req.SHA256URL); err != nil {
+		if err := broker.CheckNetOrigin(pluginID, req.SHA256URL); err != nil {
+			return nil, err
+		}
+		checksumLoopback, err = netproxy.ResolveLoopbackEndpoint(reqCtx, req.SHA256URL, nil)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -339,24 +269,27 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 	if label == "" {
 		label = filepath.Base(dest)
 	}
-	taskID := tasks.start(taskKindPluginDownload, label, "", cancel)
-	pluginDownloads.mu.Lock()
-	pluginDownloads.seq++
-	id := fmt.Sprintf("download-%d", pluginDownloads.seq)
-	pluginDownloads.m[id] = &pluginDownload{pluginID: pluginID, taskID: taskID, cancel: cancel}
-	pluginDownloads.mu.Unlock()
+	taskID := a.tasks.mgr.start(taskKindPluginDownload, label, "", cancel)
+	a.hostAPI.pluginDownloads.mu.Lock()
+	a.hostAPI.pluginDownloads.seq++
+	id := fmt.Sprintf("download-%d", a.hostAPI.pluginDownloads.seq)
+	if a.hostAPI.pluginDownloads.m == nil {
+		a.hostAPI.pluginDownloads.m = make(map[string]*pluginDownload)
+	}
+	a.hostAPI.pluginDownloads.m[id] = &pluginDownload{pluginID: pluginID, taskID: taskID, cancel: cancel}
+	a.hostAPI.pluginDownloads.mu.Unlock()
 
 	go func() {
-		// Undeclared custom mirrors must never gain internal/LAN redirect
-		// privileges even if the initial user-confirmed URL was loopback.
-		client := safeDownloadClient(req.URL, connectTimeout, !usedCustomMirror)
+		// Each URL gets its own scoped transport & redirect policy so a
+		// loopback checksum or file URL never widens internal access for the other.
+		fileClient := safeDownloadClient(req.URL, connectTimeout, !usedCustomMirror, fileLoopback)
 		var lastNotify atomic.Int64
 		progress := func(done, total int64) {
 			percent := -1.0
 			if total > 0 {
 				percent = float64(done) * 100 / float64(total)
 			}
-			tasks.update(taskID, host.Update{Kind: host.KindProgress, Done: done, Total: total, Percent: percent})
+			a.tasks.mgr.update(taskID, host.Update{Kind: host.KindProgress, Done: done, Total: total, Percent: percent})
 			now := time.Now().UnixMilli()
 			if prev := lastNotify.Load(); now-prev >= 250 && lastNotify.CompareAndSwap(prev, now) {
 				notify("download/progress", downloadEvent{ID: id, Status: "running", Done: done, Total: total, Percent: percent})
@@ -364,15 +297,16 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 		}
 		var err error
 		if want == "" {
-			want, err = resolveExpectedSum(ctx, client, req.SHA256URL, req.SHA256Name)
+			checksumClient := safeDownloadClient(req.SHA256URL, connectTimeout, true, checksumLoopback)
+			want, err = resolveExpectedSum(ctx, checksumClient, req.SHA256URL, req.SHA256Name)
 		}
 		if err == nil {
-			_, err = fetch.ResumeDirect(ctx, client, req.URL, dest, req.Size, want, progress,
+			_, err = fetch.ResumeDirect(ctx, fileClient, req.URL, dest, req.Size, want, progress,
 				fetch.ResumeOptions{MaxBytes: downloadMaxBytes, StallTimeout: stallTimeout})
 		}
-		pluginDownloads.mu.Lock()
-		delete(pluginDownloads.m, id)
-		pluginDownloads.mu.Unlock()
+		a.hostAPI.pluginDownloads.mu.Lock()
+		delete(a.hostAPI.pluginDownloads.m, id)
+		a.hostAPI.pluginDownloads.mu.Unlock()
 		cancel()
 		ev := downloadEvent{ID: id, Status: "done", Path: dest, Percent: 100}
 		switch {
@@ -382,7 +316,7 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 		default:
 			ev = downloadEvent{ID: id, Status: "failed", Error: host.RedactText(err.Error())}
 		}
-		tasks.finish(taskID, dest, err)
+		a.tasks.mgr.finish(taskID, dest, err)
 		notify("download/progress", ev)
 		broker.Audit(pluginID, "DOWNLOAD_"+strings.ToUpper(ev.Status), id)
 	}()
@@ -390,14 +324,14 @@ func (a *App) startPluginDownload(reqCtx context.Context, kernel hostMethodHost,
 }
 
 // cancelPluginDownload stops one of pluginID's own downloads.
-func cancelPluginDownload(kernel hostMethodHost, pluginID string, raw json.RawMessage) (any, error) {
+func (a *App) cancelPluginDownload(kernel hostMethodHost, pluginID string, raw json.RawMessage) (any, error) {
 	req, err := decodeHostParams[pluginproto.DownloadCancelParams](kernel, pluginID, "host/download.cancel", raw)
 	if err != nil {
 		return nil, err
 	}
-	pluginDownloads.mu.Lock()
-	d := pluginDownloads.m[req.ID]
-	pluginDownloads.mu.Unlock()
+	a.hostAPI.pluginDownloads.mu.Lock()
+	d := a.hostAPI.pluginDownloads.m[req.ID]
+	a.hostAPI.pluginDownloads.mu.Unlock()
 	if d == nil || d.pluginID != pluginID {
 		return nil, fmt.Errorf("no download %q of this plugin is running", req.ID)
 	}

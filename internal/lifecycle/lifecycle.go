@@ -89,18 +89,23 @@ func (s *Service) Start(ctx context.Context, ref driver.VMRef, stdout, stderr io
 	if err != nil {
 		return driver.StartResult{}, err
 	}
-	if s.reg != nil {
-		ev := plugin.VMEventPayload{VMName: ref.Name, VMDir: vm.Directory, DriverID: ref.DriverID}
-		if !driver.IsHosted(vm.Capabilities) {
-			for _, action := range result.PostStart {
-				if action.Kind == "qmp.watch_cold_reboot" {
-					ev.QMPAddr, _ = action.Params["qmp_addr"].(string)
-				}
+	s.emitAfterStart(ref, vm, result)
+	return result, nil
+}
+
+func (s *Service) emitAfterStart(ref driver.VMRef, vm driver.VMInfo, result driver.StartResult) {
+	if s.reg == nil {
+		return
+	}
+	ev := plugin.VMEventPayload{VMName: ref.Name, VMDir: vm.Directory, DriverID: ref.DriverID}
+	if !driver.IsHosted(vm.Capabilities) {
+		for _, action := range result.PostStart {
+			if action.Kind == "qmp.watch_cold_reboot" {
+				ev.QMPAddr, _ = action.Params["qmp_addr"].(string)
 			}
 		}
-		s.reg.Hooks().DispatchObserve(plugin.EventVMAfterStart, ev)
 	}
-	return result, nil
+	s.reg.Hooks().DispatchObserve(plugin.EventVMAfterStart, ev)
 }
 
 // Phase reports whether a VM is in its normal, installer or recovery phase.
@@ -190,7 +195,7 @@ func (s *Service) Suspend(ctx context.Context, ref driver.VMRef, progress func(d
 	if err != nil {
 		return driver.SuspendResult{}, err
 	}
-	sd, ok := d.(driver.SuspendDriver)
+	sd, ok := driver.SuspendDriverOf(d)
 	if !ok {
 		return driver.SuspendResult{}, fmt.Errorf("driver %q does not support suspend", d.ID())
 	}
@@ -214,7 +219,7 @@ func (s *Service) Resume(ctx context.Context, ref driver.VMRef, extraEnv []strin
 	if err != nil {
 		return driver.StartResult{}, err
 	}
-	sd, ok := d.(driver.SuspendDriver)
+	sd, ok := driver.SuspendDriverOf(d)
 	if !ok {
 		return driver.StartResult{}, fmt.Errorf("driver %q does not support resume", d.ID())
 	}
@@ -223,17 +228,7 @@ func (s *Service) Resume(ctx context.Context, ref driver.VMRef, extraEnv []strin
 	if err != nil {
 		return driver.StartResult{}, err
 	}
-	if s.reg != nil {
-		ev := plugin.VMEventPayload{VMName: ref.Name, VMDir: vm.Directory, DriverID: ref.DriverID}
-		if !driver.IsHosted(vm.Capabilities) {
-			for _, action := range result.PostStart {
-				if action.Kind == "qmp.watch_cold_reboot" {
-					ev.QMPAddr, _ = action.Params["qmp_addr"].(string)
-				}
-			}
-		}
-		s.reg.Hooks().DispatchObserve(plugin.EventVMAfterStart, ev)
-	}
+	s.emitAfterStart(ref, vm, result)
 	return result, nil
 }
 
@@ -242,7 +237,7 @@ func (s *Service) DiscardSuspend(ctx context.Context, ref driver.VMRef) error {
 	if err != nil {
 		return err
 	}
-	sd, ok := d.(driver.SuspendDriver)
+	sd, ok := driver.SuspendDriverOf(d)
 	if !ok {
 		return fmt.Errorf("driver %q does not support suspend", d.ID())
 	}

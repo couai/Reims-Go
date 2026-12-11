@@ -8,15 +8,19 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Nwflower/reims-go/internal/config"
+	"github.com/Nwflower/reims-go/internal/netproxy"
+	"github.com/Nwflower/reims-go/internal/plugin"
 	"github.com/Nwflower/reims-go/internal/testutil/fakedriver"
 	"github.com/Nwflower/reims-go/pkg/pluginproto"
 )
@@ -208,7 +212,7 @@ func TestHostDownloadCancelIsPerPlugin(t *testing.T) {
 	}
 	cancelBy := func(plugin string) error {
 		raw, _ := json.Marshal(map[string]any{"id": id})
-		_, err := cancelPluginDownload(nil, plugin, raw)
+		_, err := e.app.cancelPluginDownload(nil, plugin, raw)
 		return err
 	}
 	if err := cancelBy(e.other); err == nil {
@@ -226,7 +230,7 @@ func TestHostDownloadCancelIsPerPlugin(t *testing.T) {
 }
 
 func TestDownloadRedirectsNeverDowngradeOrReachInternalHosts(t *testing.T) {
-	client := safeDownloadClient("https://downloads.example.com/file", 0, true)
+	client := safeDownloadClient("https://downloads.example.com/file", 0, true, nil)
 	req := func(raw string) *http.Request {
 		u, _ := url.Parse(raw)
 		return &http.Request{URL: u}
@@ -256,13 +260,22 @@ func TestDownloadRedirectsNeverDowngradeOrReachInternalHosts(t *testing.T) {
 	if err := client.CheckRedirect(req("https://8.8.8.8/x"), long); err == nil {
 		t.Error("an eleventh redirect was allowed")
 	}
-	// A loopback origin the plugin declared may redirect within loopback.
-	local := safeDownloadClient("http://127.0.0.1:1/f", 0, true)
+	// A loopback origin the plugin declared may redirect within that same loopback endpoint,
+	// but MUST NOT redirect to private LAN or other loopback ports.
+	local := safeDownloadClient("http://127.0.0.1:1/f", 0, true, nil)
 	if err := local.CheckRedirect(req("http://127.0.0.1:1/g"), []*http.Request{req("http://127.0.0.1:1/f")}); err != nil {
-		t.Errorf("a loopback redirect from a loopback origin was refused: %v", err)
+		t.Errorf("a same-endpoint loopback redirect from a declared loopback origin was refused: %v", err)
+	}
+	for name, target := range map[string]string{
+		"private LAN from loopback":         "http://192.168.1.1/secret",
+		"other loopback port from loopback": "http://127.0.0.1:9999/other",
+	} {
+		if err := local.CheckRedirect(req(target), []*http.Request{req("http://127.0.0.1:1/f")}); err == nil {
+			t.Errorf("declared loopback redirect to %s (%s) must be rejected", name, target)
+		}
 	}
 	// An undeclared custom mirror confirmed on loopback must NOT redirect to internal/private hosts.
-	customLocal := safeDownloadClient("http://127.0.0.1:1/f", 0, false)
+	customLocal := safeDownloadClient("http://127.0.0.1:1/f", 0, false, nil)
 	for name, target := range map[string]string{
 		"private LAN": "http://192.168.1.1/secret",
 		"link local":  "http://169.254.169.254/latest/meta-data",
@@ -271,6 +284,164 @@ func TestDownloadRedirectsNeverDowngradeOrReachInternalHosts(t *testing.T) {
 		if err := customLocal.CheckRedirect(req(target), []*http.Request{req("http://127.0.0.1:1/f")}); err == nil {
 			t.Errorf("custom mirror loopback redirect to %s (%s) must be rejected", name, target)
 		}
+	}
+}
+
+func TestHostDownloadRateLimitEnforcedBeforeCustomMirrorPrompt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	e := newDownloadTestEnv(t, srv.URL)
+	prompted := false
+	e.app.confirm.emit = func(p ConfirmPrompt) {
+		prompted = true
+		go func() { _ = e.app.ResolveConfirmRequest(p.ID, true, 0, false) }()
+	}
+	// Exhaust the plugin's Host API rate limit before invoking custom mirror.
+	for i := 0; i < 120; i++ {
+		if err := e.h.Broker.AuthorizeAll(e.plugin, "host/download.start", nil); err != nil {
+			t.Fatalf("setup rate call %d failed: %v", i+1, err)
+		}
+	}
+	if _, err := e.start(t, e.plugin, map[string]any{
+		"url":                 "https://mirror.example.com/file.bin",
+		"sha256":              sum([]byte("ok")),
+		"dest":                "file.bin",
+		"allow_custom_mirror": true,
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "rate limit") {
+		t.Fatalf("err = %v, want rate limit rejection", err)
+	}
+	if prompted {
+		t.Fatal("rate-limited custom mirror still triggered a confirmation prompt")
+	}
+}
+
+func TestCustomMirrorPinnedLocalhostRedirectRejectedBeforeDNS(t *testing.T) {
+	pinned := &netproxy.LoopbackEndpoint{
+		Host:  "localhost",
+		Port:  "8080",
+		Addrs: []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+	}
+	customLocal := safeDownloadClient("http://localhost:8080/start", 0, false, pinned)
+	req := func(raw string) *http.Request {
+		u, _ := url.Parse(raw)
+		return &http.Request{URL: u}
+	}
+	err := customLocal.CheckRedirect(req("http://localhost:8080/other"), []*http.Request{req("http://localhost:8080/start")})
+	if err == nil || !strings.Contains(err.Error(), "pinned loopback custom mirror") {
+		t.Fatalf("err = %v, want pinned loopback custom mirror rejection before DNS lookup", err)
+	}
+}
+
+func TestRequestHostConfirmDoesNotInvokeInUseProbe(t *testing.T) {
+	e := newDownloadTestEnv(t)
+	var probeCalls atomic.Int32
+	e.h.Registry.SetInUseChecker(func(string) (bool, string, error) {
+		probeCalls.Add(1)
+		return false, "", nil
+	})
+	e.app.confirm.emit = func(p ConfirmPrompt) {
+		go func() { _ = e.app.ResolveConfirmRequest(p.ID, false, 0, false) }()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	res, err := e.app.requestHostConfirm(ctx, e.h.Broker, e.h.Registry, e.plugin, ConfirmPrompt{
+		Kind:   "custom_mirror",
+		Origin: "https://mirror.example.com",
+		Title:  "Confirm",
+	})
+	if err != nil {
+		t.Fatalf("requestHostConfirm failed: %v", err)
+	}
+	if res.Approved {
+		t.Fatal("expected declined confirmation")
+	}
+	if got := probeCalls.Load(); got != 0 {
+		t.Fatalf("requestHostConfirm triggered inUseChecker %d time(s); must use AuthSnapshot", got)
+	}
+}
+
+func TestHostDownloadProductionWrapperChargesSingleRateToken(t *testing.T) {
+	body := []byte("payload")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sums" {
+			fmt.Fprintln(w, sum(body))
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.DataRoot = t.TempDir()
+	mgr, err := plugin.NewManager(plugin.ManagerOptions{DataRoot: cfg.DataRoot, HostVersion: "0.0.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mgr.Close)
+	const pid = "vendor.dlwrap"
+	if err := mgr.Registry().Register(plugin.PluginDef{
+		Manifest: plugin.Manifest{
+			ID:          pid,
+			Version:     "1.0.0",
+			Name:        plugin.LocalizedText{EnUS: pid},
+			Permissions: []string{"net:" + srv.URL},
+		},
+		Source:   plugin.SourceBuiltin,
+		Desired:  true,
+		Activate: func(context.Context, *plugin.Scope) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.Registry().Reconcile(context.Background())
+
+	a := &App{cfg: cfg, pluginMgr: mgr}
+	handlers := a.downloadHostHandlers(mgr, pid)
+	startHandler := handlers["host/download.start"]
+	if startHandler == nil {
+		t.Fatal("missing host/download.start handler")
+	}
+
+	// Burn 119 tokens; the 120th call with BOTH url and sha256_url must succeed
+	// (charging 1 token total, not 2), and the 121st call (custom mirror) must
+	// fail rate limit BEFORE confirmation.
+	for i := 0; i < 119; i++ {
+		if err := mgr.Broker().AuthorizeAll(pid, "host/download.start", nil); err != nil {
+			t.Fatalf("warmup token %d failed: %v", i+1, err)
+		}
+	}
+	rawOK, _ := json.Marshal(map[string]any{
+		"url":        srv.URL + "/file.bin",
+		"sha256_url": srv.URL + "/sums",
+		"dest":       "ok.bin",
+	})
+	if _, err := startHandler(context.Background(), rawOK); err != nil {
+		t.Fatalf("120th call with url + sha256_url failed (double-charged?): %v", err)
+	}
+	t.Cleanup(func() {
+		a.tasks.mgr.cancelAll()
+		waitFor(t, "background download to stop before TempDir cleanup", func() bool {
+			return !a.tasks.mgr.hasRunningDownload()
+		})
+	})
+	prompted := false
+	a.confirm.emit = func(p ConfirmPrompt) {
+		prompted = true
+		go func() { _ = a.ResolveConfirmRequest(p.ID, true, 0, false) }()
+	}
+	rawMirror, _ := json.Marshal(map[string]any{
+		"url":                 "https://mirror.example.com/file.bin",
+		"sha256":              sum(body),
+		"dest":                "mirror.bin",
+		"allow_custom_mirror": true,
+	})
+	if _, err := startHandler(context.Background(), rawMirror); err == nil || !strings.Contains(strings.ToLower(err.Error()), "rate limit") {
+		t.Fatalf("121st custom-mirror call err = %v, want rate limit error", err)
+	}
+	if prompted {
+		t.Fatal("rate-limited production host/download.start still prompted for custom mirror")
 	}
 }
 

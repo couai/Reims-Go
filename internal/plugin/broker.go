@@ -151,114 +151,14 @@ func netPermissionMatches(permission string, u *url.URL) bool {
 	return spec == host
 }
 
-// ErrNetOriginNotDeclared is returned by Broker.AuthorizeNetOrigin when the URL
-// is syntactically valid and safe (no userinfo, allowed scheme, active plugin,
-// within rate limits) but its origin is not listed in the plugin's net: grants.
+// ErrNetOriginNotDeclared is returned by Broker.CheckNetOrigin /
+// AuthorizeNetOrigin when the URL is syntactically valid and safe (no userinfo,
+// allowed scheme, active plugin) but its origin is not listed in the plugin's
+// net: grants.
 var ErrNetOriginNotDeclared = errors.New("network origin not declared")
-
-// AuthorizeNetOrigin checks that pluginID is active and may reach rawURL: the
-// URL must name a `net:` origin the plugin declared, use HTTPS (plain HTTP is
-// allowed for loopback only) and carry no user info.
-func (b *Broker) AuthorizeNetOrigin(pluginID, rawURL string) error {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" || u.Hostname() == "" {
-		return fmt.Errorf("invalid URL %q", rawURL)
-	}
-	if u.User != nil {
-		b.Audit(pluginID, "DENY", "URL with user info")
-		return errors.New("URLs with user info are not allowed")
-	}
-	switch u.Scheme {
-	case "https":
-	case "http":
-		if !IsLoopbackHost(u.Hostname()) {
-			b.Audit(pluginID, "DENY", "plain HTTP to "+u.Hostname())
-			return fmt.Errorf("plain HTTP is only allowed for loopback hosts, not %q", u.Hostname())
-		}
-	default:
-		return fmt.Errorf("unsupported URL scheme %q", u.Scheme)
-	}
-	if b.reg == nil {
-		return errors.New("registry unavailable")
-	}
-	info, ok := b.reg.Info(pluginID)
-	if !ok {
-		return fmt.Errorf("unknown plugin %q", pluginID)
-	}
-	if info.State != StateActive && info.State != StateDegraded {
-		return fmt.Errorf("plugin %q is not active (state=%s)", pluginID, info.State)
-	}
-	if info.NeedsApproval {
-		return fmt.Errorf("plugin %q requires permission approval", pluginID)
-	}
-	for _, p := range info.Permissions {
-		if netPermissionMatches(p.Name, u) {
-			if !b.allowRate(pluginID) {
-				b.Audit(pluginID, "RATE_LIMIT", "net:"+u.Host)
-				return fmt.Errorf("plugin %q exceeded Host API rate limit", pluginID)
-			}
-			return nil
-		}
-	}
-	b.Audit(pluginID, "DENY", "undeclared network origin "+u.Scheme+"://"+u.Host)
-	return fmt.Errorf("%w: plugin %q has not declared net:%s://%s", ErrNetOriginNotDeclared, pluginID, u.Scheme, u.Host)
-}
 
 func vmRefMapKey(driverID, name string) string {
 	return strings.ToLower(strings.TrimSpace(driverID)) + "\x00" + strings.ToLower(strings.TrimSpace(name))
-}
-
-// Authorize verifies that pluginID is active, holds perm (and has approved it
-// when medium/high risk), and is within its rate limit (§7.1, §7.3).
-func (b *Broker) Authorize(pluginID, perm string) error {
-	if ClassifyPermission(perm) == PermForbidden {
-		b.Audit(pluginID, "DENY", fmt.Sprintf("forbidden permission %q", perm))
-		return fmt.Errorf("permission %q does not exist or is forbidden", perm)
-	}
-	if b.reg == nil {
-		return errors.New("registry unavailable")
-	}
-	info, ok := b.reg.Info(pluginID)
-	if !ok {
-		return fmt.Errorf("unknown plugin %q", pluginID)
-	}
-	if info.State != StateActive && info.State != StateDegraded {
-		return fmt.Errorf("plugin %q is not active (state=%s)", pluginID, info.State)
-	}
-	if info.NeedsApproval {
-		b.Audit(pluginID, "DENY", fmt.Sprintf("unapproved plugin attempted %q", perm))
-		return fmt.Errorf("plugin %q requires high-risk permission approval", pluginID)
-	}
-	declared := false
-	for _, p := range info.Permissions {
-		if p.Name == perm {
-			declared = true
-			break
-		}
-	}
-	if !declared {
-		b.Audit(pluginID, "DENY", fmt.Sprintf("undeclared permission %q", perm))
-		return fmt.Errorf("plugin %q lacks permission %q", pluginID, perm)
-	}
-	if ClassifyPermission(perm) == PermHigh && info.Source != SourceBuiltin && info.Source != SourceBundled {
-		approved := false
-		for _, ap := range info.ApprovedPermissions {
-			if ap == perm {
-				approved = true
-				break
-			}
-		}
-		if !approved {
-			b.Audit(pluginID, "DENY", fmt.Sprintf("unapproved high-risk permission %q", perm))
-			return fmt.Errorf("plugin %q has not approved high-risk permission %q", pluginID, perm)
-		}
-	}
-	// Rate limit: max 120 Host API calls / second per plugin.
-	if !b.allowRate(pluginID) {
-		b.Audit(pluginID, "RATE_LIMIT", perm)
-		return fmt.Errorf("plugin %q exceeded Host API rate limit", pluginID)
-	}
-	return nil
 }
 
 // AllowRate checks that pluginID is active and within its 120 req/s Host API
@@ -374,6 +274,10 @@ func (b *Broker) Notify(pluginID, title, body string) error {
 	if err := b.Authorize(pluginID, "ui:notify"); err != nil {
 		return err
 	}
+	return b.notifyChecked(pluginID, title, body)
+}
+
+func (b *Broker) notifyChecked(pluginID, title, body string) error {
 	b.Audit(pluginID, "NOTIFY", title+": "+body)
 	b.mu.Lock()
 	fn := b.onNotify
@@ -431,6 +335,10 @@ func (b *Broker) SpawnManagedVMProcessWithRef(ctx context.Context, pluginID stri
 	if err := b.Authorize(pluginID, "process:spawn"); err != nil {
 		return 0, err
 	}
+	return b.spawnManagedVMProcessChecked(ctx, pluginID, ref, exePath, args, workDir, env)
+}
+
+func (b *Broker) spawnManagedVMProcessChecked(ctx context.Context, pluginID string, ref VMRef, exePath string, args []string, workDir string, env []string) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -616,6 +524,10 @@ func (b *Broker) StopManagedVMProcess(pluginID string, pid int) error {
 	if err := b.Authorize(pluginID, "vm:control"); err != nil {
 		return err
 	}
+	return b.stopManagedVMProcessChecked(pluginID, pid)
+}
+
+func (b *Broker) stopManagedVMProcessChecked(pluginID string, pid int) error {
 	b.mu.Lock()
 	mp := b.procs[pid]
 	b.mu.Unlock()
@@ -633,6 +545,10 @@ func (b *Broker) StopManagedVMProcessByRef(pluginID string, ref VMRef) error {
 	if err := b.Authorize(pluginID, "vm:control"); err != nil {
 		return err
 	}
+	return b.stopManagedVMProcessByRefChecked(pluginID, ref)
+}
+
+func (b *Broker) stopManagedVMProcessByRefChecked(pluginID string, ref VMRef) error {
 	driverID, err := b.resolveRefDriver(pluginID, ref.DriverID)
 	if err != nil {
 		return err
@@ -758,6 +674,10 @@ func (b *Broker) ReportVMState(pluginID string, rep ReportedVMState) error {
 	if err := b.Authorize(pluginID, "driver:vm"); err != nil {
 		return err
 	}
+	return b.reportVMStateChecked(pluginID, rep)
+}
+
+func (b *Broker) reportVMStateChecked(pluginID string, rep ReportedVMState) error {
 	driverID, err := b.resolveRefDriver(pluginID, rep.Ref.DriverID)
 	if err != nil {
 		return err
