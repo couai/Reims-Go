@@ -226,6 +226,14 @@ func rewriteStambhaArgs(rawArgs []string, profile stambhaProfile, qemuShareDir s
 	} else if !profile.Display {
 		out = append(out, "-device", "VGA")
 	}
+	if profile.Restore != nil || profile.GuestNet {
+		out = append(out, "-netdev", "user,id=stela-net", "-device", "virtio-net-pci,netdev=stela-net,romfile=")
+	}
+	if profile.Restore != nil {
+		// Restart through the client after restore so the installer cannot
+		// boot again and erase the disk it just prepared.
+		out = append(out, "-no-reboot")
+	}
 	if qemuShareDir != "" {
 		out = append(out, "-L", qemuShareDir)
 	}
@@ -350,7 +358,9 @@ func stageStambhaBootVolume(srcDir, vmDir, runtimeEFI string, profile stambhaPro
 		if err != nil {
 			return err
 		}
-		if strings.EqualFold(rel, efiRel) {
+		// Stela reads choices.cfg before stela.cfg. Only the staged copy must
+		// use the VM-specific arguments; do not touch the original boot folder.
+		if strings.EqualFold(rel, efiRel) || strings.EqualFold(rel, filepath.Join("EFI", "stela", "choices.cfg")) {
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}
@@ -392,6 +402,9 @@ func stageStambhaBootVolume(srcDir, vmDir, runtimeEFI string, profile stambhaPro
 	flags := strings.TrimSpace(string(raw))
 	combined := flags + " " + profile.StelaArgs
 	var extra []string
+	if profile.GuestNet && !stambhaHasFlag(combined, "--guest-network") {
+		extra = append(extra, "--guest-network")
+	}
 	if profile.HostedGPU {
 		if !stambhaHasFlag(combined, "--hosted-reims-base") {
 			extra = append(extra, "--hosted-reims-base", stambhaHostedReimsBase)

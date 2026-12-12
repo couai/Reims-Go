@@ -347,7 +347,15 @@ func (a *App) PrepareVMProvision(name string, req ProvisionRequest) error {
 	if err != nil {
 		return err
 	}
-	det, err := c.Show(a.baseCtx(), name)
+	ctx := a.baseCtx()
+	unlockGT := a.lockGuestToolsVM(name)
+	defer unlockGT()
+	unlockReg, err := c.LockDeleteRegistry(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlockReg()
+	det, err := c.Show(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -358,7 +366,7 @@ func (a *App) PrepareVMProvision(name string, req ProvisionRequest) error {
 		return fmt.Errorf("cannot overwrite existing REIMSPROV while VM %q is %s; stop the VM first", det.Name, det.State)
 	}
 	req.Password = password
-	return a.prepareVMProvisionForDir(det.Name, det.Directory, req)
+	return a.prepareVMProvisionForDirLocked(det.Name, det.Directory, req)
 }
 
 func (a *App) hasVMProvisionDir(vmDir string) bool {
@@ -374,6 +382,12 @@ func (a *App) writeProvisionReadyMarker(vmDir string) {
 }
 
 func (a *App) prepareVMProvisionForDir(vmName, vmDir string, req ProvisionRequest) error {
+	unlock := a.lockGuestToolsVM(vmName)
+	defer unlock()
+	return a.prepareVMProvisionForDirLocked(vmName, vmDir, req)
+}
+
+func (a *App) prepareVMProvisionForDirLocked(vmName, vmDir string, req ProvisionRequest) error {
 	password := req.Password
 	req.Password = ""
 	defer func() { password = "" }()
@@ -392,13 +406,11 @@ func (a *App) prepareVMProvisionForDir(vmName, vmDir string, req ProvisionReques
 	installTools := req.InstallGuestTools == nil || *req.InstallGuestTools
 	if installTools {
 		if srv, port, gerr := a.ensureGuestToolsBridge(); gerr == nil && port > 0 {
-			unlock := a.lockGuestToolsVM(vmName)
 			gtCfg, cfgErr := guesttools.LoadOrCreateVMConfig(vmDir, vmName, a.vmSharedDir(vmName), port)
 			if cfgErr == nil && srv != nil {
 				validated, _ := a.validatedShareConfig(gtCfg)
 				srv.RegisterVM(validated)
 			}
-			unlock()
 			if cfgErr == nil {
 				for _, pf := range guesttools.ToolsProvisionFiles(gtCfg) {
 					cfg.GuestTools = append(cfg.GuestTools, installer.ProvisionGuestToolFile{

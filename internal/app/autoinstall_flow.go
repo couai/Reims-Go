@@ -301,14 +301,20 @@ func (a *App) StartAutoInstall(req AutoInstallStartRequest) (map[string]any, err
 			a.rollbackAutoInstallStart(mgr, provider.PluginID, vm, secretSetting, ephemeralToken, phaseToken, "start_aborted", guard)
 			return nil, uerr
 		}
-		perr := a.prepareVMProvisionForDir(vm.Name, vm.Directory, ProvisionRequest{
+		provReq := ProvisionRequest{
 			FullName:          strings.TrimSpace(req.FullName),
 			AccountName:       strings.TrimSpace(req.AccountName),
 			Password:          password,
 			Appearance:        strings.TrimSpace(req.Appearance),
 			SLAAccepted:       req.SLAAccepted,
 			InstallGuestTools: req.InstallGuestTools,
-		})
+		}
+		var perr error
+		if vm.DriverID == "" || vm.DriverID == driver.BuiltinReimsMacOSDriverID {
+			perr = a.PrepareVMProvision(vm.Name, provReq)
+		} else {
+			perr = a.prepareVMProvisionForDir(vm.Name, vm.Directory, provReq)
+		}
 		releaseUse()
 		if perr != nil {
 			a.emitVMLog(vm.Name, "Warning: REIMSPROV provisioning skipped (continuing with OCR fallback): "+perr.Error())

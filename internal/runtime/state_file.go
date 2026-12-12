@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"time"
 
@@ -251,26 +252,72 @@ func ActivateForKind(ctx context.Context, cfg *config.Config, kind, commit strin
 	return SaveMultiKindState(&current, state)
 }
 
-func validateKindRequiredFiles(bundleDir string, spec KindSpec) error {
-	if spec.Builtin || len(spec.RequiredFiles) == 0 {
+var stambhaRequiredFiles = []string{
+	"bin/stambha-engine.exe",
+	"qemu/bin/qemu-system-x86_64.exe",
+	"qemu/bin/qemu-img.exe",
+	"firmware/stambha.efi",
+	"firmware/edk2-code.fd",
+	"firmware/edk2-vars.fd",
+}
+
+func validateKindRequiredFiles(bundleDir string, spec KindSpec, registered bool) error {
+	required := spec.RequiredFiles
+	if spec.Kind == StambhaKind && len(required) == 0 {
+		required = stambhaRequiredFiles
+	}
+	if !spec.Builtin && spec.Kind != StambhaKind && !registered {
+		return fmt.Errorf("runtime kind %q is not registered; enable its plugin before importing", spec.Kind)
+	}
+	if len(required) == 0 {
 		return nil
 	}
 	realBundle, err := filepath.EvalSymlinks(bundleDir)
 	if err != nil {
 		return err
 	}
-	for _, rel := range spec.RequiredFiles {
+	for _, rel := range required {
 		rel = strings.TrimSpace(rel)
 		if rel == "" {
 			continue
 		}
 		fp, err := resolveContainedPath(realBundle, rel)
+		if err != nil && goruntime.GOOS != "windows" && strings.HasSuffix(strings.ToLower(rel), ".exe") {
+			if alt, altErr := resolveContainedPath(realBundle, rel[:len(rel)-4]); altErr == nil {
+				fp, err = alt, nil
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("runtime kind %q required file %q: %w", spec.Kind, rel, err)
 		}
-		if info, err := os.Stat(fp); err != nil || info.IsDir() {
+		info, err := os.Stat(fp)
+		if err != nil || !info.Mode().IsRegular() {
 			return fmt.Errorf("runtime kind %q missing required file %q", spec.Kind, rel)
+		}
+		if info.Size() == 0 {
+			return fmt.Errorf("runtime kind %q required file %q is empty", spec.Kind, rel)
 		}
 	}
 	return nil
+}
+
+func readManifest(path string) (Manifest, error) {
+	var m Manifest
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return m, err
+	}
+	// Strip UTF-8 BOM if written by Windows PowerShell Set-Content -Encoding utf8.
+	raw = []byte(strings.TrimPrefix(string(raw), "\uFEFF"))
+	if err = json.Unmarshal(raw, &m); err != nil {
+		return m, err
+	}
+	var keys map[string]json.RawMessage
+	if err = json.Unmarshal(raw, &keys); err != nil {
+		return m, err
+	}
+	if _, declared := keys["capabilities"]; !declared {
+		m.Capabilities = legacyCapabilities(m)
+	}
+	return m, nil
 }

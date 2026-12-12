@@ -13,6 +13,7 @@ import React, { Suspense, lazy, useEffect, useId, useRef, useState } from 'react
 import { I18nKey, t } from '../i18n'
 import { hasVisibleDialog } from '../lib/dialogState'
 import {
+  canShowMacOSRestorePoints,
   defaultEndpointAction,
   endpointKey,
   guestFamilyOf,
@@ -219,7 +220,11 @@ export const VMPage: React.FC<Props> = ({
   })
 
   const canUseHostDNS = !!detail && !installing && !detail.guest_tools_disabled && isMacOSDriver && state !== 'broken'
-  const features = vmFeatures({ driver_id: driverID, capabilities: vmInfo?.capabilities })
+  const headlessRestore = vmInfo?.driver_data?.headless_restore === true
+  const installStage = vmInfo?.driver_data?.install_stage
+  const installingARM = installStage === 'restoring' || installStage === 'first_boot' || installStage === 'setup_assistant'
+  const available = vmFeatures({ driver_id: driverID, capabilities: vmInfo?.capabilities })
+  const features = headlessRestore ? { ...available, fullscreen: false, screenshot: false } : available
   const guestFamily = guestFamilyOf({ driver_id: driverID, guest_os: vmInfo?.guest_os })
   const guestArt = !isMacOSDriver && hasGuestArt(guestFamily)
   const phase = vmInfo?.phase
@@ -258,9 +263,8 @@ export const VMPage: React.FC<Props> = ({
 
   const ssh = useSSHAccess({ locale, driverID, name, enabled: isMacOSDriver, onToast, onError })
 
-  const isQcow2 = !!detail && /\.qcow2$/i.test(detail.disk ?? '')
   const showSnapshots = isMacOSDriver
-    ? !!detail && !detail.has_installer && !detail.recovery_mode && isQcow2
+    ? canShowMacOSRestorePoints(detail)
     : features.snapshot && state !== 'broken' && state !== 'driver_unavailable'
 
   const gtConnected = !!(stats?.guest_tools_connected ?? detail?.guest_tools_connected)
@@ -316,6 +320,12 @@ export const VMPage: React.FC<Props> = ({
           </Button>
         </Tip>
       )
+    } else if (headlessRestore) {
+      primary = (
+        <Tip label={tr('armInstallNoWindowTip')}>
+          <Button variant="primary" icon={<Terminal size={14} aria-hidden="true" />} onClick={onViewLogs}>{tr('viewLogs')}</Button>
+        </Tip>
+      )
     } else if (access?.kind === 'window') {
       primary = (
         <Tip label={showLabel} shortcut={PRIMARY_SHORTCUT}>
@@ -325,7 +335,8 @@ export const VMPage: React.FC<Props> = ({
         </Tip>
       )
     }
-    secondary = <ShutdownButton key={name} locale={locale} busyAction={busyAction} onAction={onAction} />
+    const shutdown = <ShutdownButton key={name} locale={locale} busyAction={busyAction} onAction={onAction} />
+    secondary = installingARM ? <Tip label={tr('armInstallStopTip')}><span>{shutdown}</span></Tip> : shutdown
   } else if (state === 'broken') {
     primary = <Button variant="primary" icon={<Terminal size={14} aria-hidden="true" />} onClick={onViewLogs}>{tr('viewLogs')}</Button>
   }
@@ -506,7 +517,7 @@ export const VMPage: React.FC<Props> = ({
               shotLabel={tr('copyScreenshot')}
               fullscreenLabel={features.fullscreen && detail?.graphics !== 'vmware-svga' ? tr('toggleFullscreen') : undefined}
               onStart={!busy && (state === 'stopped' || (suspended && canSuspend)) ? () => onAction(suspended ? 'resume' : 'start') : undefined}
-              onShow={running && !busy && features.window ? () => onAction('focus') : undefined}
+              onShow={running && !busy && !headlessRestore && features.window ? () => onAction('focus') : undefined}
               onScreenshot={running && !busy && features.screenshot ? () => onAction('screenshot') : undefined}
               onFullscreen={running && !busy && features.fullscreen && detail?.graphics !== 'vmware-svga' ? () => onAction('fullscreen') : undefined}
             />
@@ -562,6 +573,8 @@ export const VMPage: React.FC<Props> = ({
         )}
 
         <VMNotices
+          vmInfo={vmInfo}
+          onViewLogs={onViewLogs}
           locale={locale}
           state={state}
           canSuspend={canSuspend}

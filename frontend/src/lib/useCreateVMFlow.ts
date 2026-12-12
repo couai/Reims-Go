@@ -12,7 +12,6 @@ import type {
   DriverSummary,
   Locale,
   ProvisionRequest,
-  VMDetail,
 } from '../types'
 import { errorToast, type ToastInput } from '../ui/toast'
 import { api } from '../wails'
@@ -28,16 +27,15 @@ export function useCreateVMFlow(opts: {
   /** Optional current page/VM selection so background-navigation checks stay exact. */
   selected?: string
   setSelected: (id: string) => void
-  setDetail: (detail: VMDetail | null) => void
-  setShowSettings: (open: boolean) => void
+  openVMSettings: (ref: string) => void
   onTrackPendingCreate?: (name: string) => void
-  refresh: (reloadDetail?: boolean) => Promise<void>
+  refresh: (reloadDetail?: boolean) => Promise<unknown>
   pushToast: (toast: ToastInput) => void
   fail: (title: string, error: unknown) => void
 }) {
   const {
     state, locale, hostPageID, stambhaAvailable, fixedModeSupported,
-    setSelected, setDetail, setShowSettings, onTrackPendingCreate, refresh, pushToast, fail,
+    setSelected, openVMSettings, onTrackPendingCreate, refresh, pushToast, fail,
   } = opts
   const tr = (k: I18nKey, v?: Record<string, string | number>) => t(locale, k, v)
 
@@ -209,20 +207,19 @@ export function useCreateVMFlow(opts: {
         }
         return refresh()
       })
-      .catch((e) => {
-        void refresh()
+      .catch(async (e) => {
         if (parseAppError(e).code === 'E_NETWORK_CREATE_BRIDGE_PENDING') {
+          await refresh()
           pushToast({
             ...errorToast(locale, tr('toastCreated', { name }), e),
             action: {
               label: tr('settings'),
-              onClick: () => {
-                api.GetVMDetail(name).then((d) => { setDetail(d); setSelected(name); setShowSettings(true) }).catch((err) => fail(tr('failGeneric'), err))
-              },
+              onClick: () => openVMSettings(`builtin.driver.reims-macos:${name}`),
             },
           })
           return
         }
+        void refresh()
         setPendingCreates((prev) => prev.filter((item) => item !== name))
         if (/\bcontext canceled\b/i.test(errText(e))) {
           pushToast({
