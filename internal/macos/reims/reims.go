@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Nwflower/reims-go/internal/config"
 	"github.com/Nwflower/reims-go/internal/driver"
@@ -29,6 +30,8 @@ type Client struct {
 	WindowAspectLock bool
 
 	imagesDir   string
+	tempDir     string
+	qemuPath    string
 	registryDir string
 	probeGPUs   func() []host.GPUInfo
 	statFile    func(string) (os.FileInfo, error)
@@ -38,6 +41,7 @@ type Client struct {
 func NewClient(cfg *config.Config, installed rt.Installed) *Client {
 	c := &Client{
 		Binary:           installed.ReimsCtlPath(),
+		qemuPath:         installed.QemuPath(),
 		Env:              rt.BuildChildEnv(cfg, installed),
 		DisplayFixedMode: installed.Manifest.HasCapability("display-fixed-mode"),
 		WindowAspectLock: installed.Manifest.HasCapability(rt.WindowAspectLockCapability),
@@ -50,6 +54,7 @@ func NewClient(cfg *config.Config, installed rt.Installed) *Client {
 				return rt.CheckLaunch(ctx, selection, installed, warnings)
 			}
 			c.imagesDir = cfg.ImagesDir()
+			c.tempDir = cfg.TempDir()
 			c.registryDir = filepath.Join(cfg.XDGConfigDir(), "reims-ctl")
 			for _, entry := range c.Env {
 				key, value, _ := strings.Cut(entry, "=")
@@ -97,6 +102,7 @@ type VMDetail struct {
 	State                  string `json:"state"`
 	Kind                   string `json:"kind"`
 	Directory              string `json:"directory"`
+	QMPSocket              string `json:"-"`
 	CPUs                   int    `json:"cpus"`
 	Memory                 string `json:"memory"`
 	Disk                   string `json:"disk"`
@@ -228,9 +234,19 @@ var (
 )
 
 func (c *Client) run(ctx context.Context, stdout, stderr io.Writer, args ...string) error {
+	return c.runWithEnv(ctx, "", stdout, stderr, args...)
+}
+
+func (c *Client) runWithEnv(ctx context.Context, env string, stdout, stderr io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
 	host.HideConsole(cmd)
 	cmd.Env = c.Env
+	if env != "" {
+		if cmd.Env == nil {
+			cmd.Env = os.Environ()
+		}
+		cmd.Env = append(slices.Clip(cmd.Env), env)
+	}
 	if stdout != nil {
 		cmd.Stdout = stdout
 	}
@@ -241,8 +257,9 @@ func (c *Client) run(ctx context.Context, stdout, stderr io.Writer, args ...stri
 }
 
 func (c *Client) List(ctx context.Context) ([]VMListItem, error) {
+	c.recoverForInspection("")
 	var out, errBuf bytes.Buffer
-	if err := c.run(ctx, &out, &errBuf, "list", "--json"); err != nil {
+	if err := c.runWithEnv(ctx, "REIMS_CTL_INSPECT_ONLY=1", &out, &errBuf, "list", "--json"); err != nil {
 		return nil, fmt.Errorf("reims-ctl list: %w (%s)", err, strings.TrimSpace(errBuf.String()))
 	}
 	var list []VMListItem
@@ -253,8 +270,9 @@ func (c *Client) List(ctx context.Context) ([]VMListItem, error) {
 }
 
 func (c *Client) ListRaw(ctx context.Context) ([]map[string]any, error) {
+	c.recoverForInspection("")
 	var out, errBuf bytes.Buffer
-	if err := c.run(ctx, &out, &errBuf, "list", "--json"); err != nil {
+	if err := c.runWithEnv(ctx, "REIMS_CTL_INSPECT_ONLY=1", &out, &errBuf, "list", "--json"); err != nil {
 		return nil, fmt.Errorf("reims-ctl list: %w (%s)", err, strings.TrimSpace(errBuf.String()))
 	}
 	var list []map[string]any
@@ -265,8 +283,9 @@ func (c *Client) ListRaw(ctx context.Context) ([]map[string]any, error) {
 }
 
 func (c *Client) Show(ctx context.Context, name string) (VMDetail, error) {
+	c.recoverForInspection(name)
 	var out, errBuf bytes.Buffer
-	if err := c.run(ctx, &out, &errBuf, "show", name); err != nil {
+	if err := c.runWithEnv(ctx, "REIMS_CTL_INSPECT_ONLY=1", &out, &errBuf, "show", name); err != nil {
 		return VMDetail{}, fmt.Errorf("reims-ctl show %s: %w (%s)", name, err, strings.TrimSpace(errBuf.String()))
 	}
 	d := ParseShow(name, out.String())
@@ -317,18 +336,118 @@ func (c *Client) Set(ctx context.Context, o SetOpts, stdout, stderr io.Writer) e
 	return c.run(ctx, stdout, stderr, args...)
 }
 
+type IncomingSupport struct {
+	OneShot bool
+	Checked bool
+}
+
+// SupportsIncoming probes the selected runtime each time. Only a successful
+// help response can establish that the legacy launch is needed.
+func (c *Client) SupportsIncoming(ctx context.Context, needExtraArgs bool) (IncomingSupport, error) {
+	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	err := c.runWithEnv(probe, "NO_COLOR=1", &out, &out, "start", "--help")
+	if probe.Err() != nil {
+		return IncomingSupport{}, probe.Err()
+	}
+	if err != nil {
+		return IncomingSupport{}, fmt.Errorf("reims-ctl start --help: %w (%s)", err, strings.TrimSpace(out.String()))
+	}
+	return parseStartHelp(out.String(), needExtraArgs), nil
+}
+
+var (
+	ansiCSI           = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	optionsHeading    = regexp.MustCompile(`(?m)^Options:[ \t\r]*$`)
+	optionDeclaration = regexp.MustCompile(`^([ \t]*)(?:(-[a-zA-Z0-9])(?:,[ \t]*(--[a-zA-Z0-9-]+))?|(--[a-zA-Z0-9-]+))(?:[= \t]|$)`)
+)
+
+func parseStartHelp(help string, needExtraArgs bool) IncomingSupport {
+	help = ansiCSI.ReplaceAllString(help, "")
+	heading := optionsHeading.FindStringIndex(help)
+	if heading != nil {
+		help = help[heading[1]:]
+	}
+	shortCol, longCol := -1, -1
+	var incoming, extraArgs, digest, dir, receipt bool
+	for line := range strings.SplitSeq(help, "\n") {
+		line = strings.TrimRight(line, "\r \t")
+		if line == "" {
+			continue
+		}
+		if strings.HasSuffix(strings.TrimSpace(line), ":") && !strings.HasPrefix(strings.TrimSpace(line), "-") {
+			break
+		}
+		if line[0] != ' ' && line[0] != '\t' && line[0] != '-' {
+			if heading != nil || longCol >= 0 || line == "Examples:" {
+				break
+			}
+			continue
+		}
+		fields := optionDeclaration.FindStringSubmatch(line)
+		if fields == nil {
+			continue
+		}
+		col := len(fields[1])
+		if longCol >= 0 && col > longCol {
+			continue // Wrapped descriptions sometimes start with an option name.
+		}
+		option := fields[4]
+		if fields[2] != "" {
+			if shortCol >= 0 && col > shortCol {
+				continue
+			}
+			shortCol = col
+			// clap reserves "-x, " before aligned long-only declarations.
+			option = fields[3]
+			longCol = max(longCol, col+4, strings.Index(line, option))
+		} else if longCol < 0 {
+			longCol = col
+		}
+		if option == "" {
+			continue
+		}
+		tail := line[strings.Index(line, option)+len(option):]
+		switch option {
+		case "--incoming":
+			incoming = incoming || tail == "" || strings.HasPrefix(tail, "  ") || strings.HasPrefix(tail, "\t")
+		case "--extra-args":
+			extraArgs = extraArgs || strings.HasPrefix(tail, " <ARGS>") || strings.HasPrefix(tail, "=<ARGS>")
+		case "--expected-config-sha256":
+			digest = true
+		case "--expected-vm-dir":
+			dir = true
+		case "--incoming-json":
+			receipt = true
+		}
+	}
+	oneShot := incoming && (!needExtraArgs || extraArgs)
+	return IncomingSupport{OneShot: oneShot, Checked: oneShot && digest && dir && receipt}
+}
+
 func (c *Client) Start(ctx context.Context, name string, stdout, stderr io.Writer) error {
-	release, err := c.LockDiskForWrite(ctx, name, "")
+	release, err := c.LockLaunch(ctx, name, stderr)
 	if err != nil {
 		return err
 	}
 	defer release()
+	return c.run(ctx, stdout, stderr, "start", name)
+}
+
+// LockLaunch completes the blocking preflight before the final snapshot validation.
+func (c *Client) LockLaunch(ctx context.Context, name string, stderr io.Writer) (func(), error) {
+	release, err := c.LockDiskForWrite(ctx, name, "")
+	if err != nil {
+		return nil, err
+	}
 	if c.checkLaunch != nil {
 		if err := c.checkLaunch(ctx, stderr); err != nil {
-			return err
+			release()
+			return nil, err
 		}
 	}
-	return c.run(ctx, stdout, stderr, "start", name)
+	return release, nil
 }
 
 func (c *Client) Stop(ctx context.Context, name string, stdout, stderr io.Writer, flags ...string) error {

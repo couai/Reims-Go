@@ -150,6 +150,9 @@ func (a *App) prepareManagedVMNetwork(ctx context.Context, name string, resume b
 	if record.Pending {
 		return nil, networkmsg.Error("packet_pending", nil)
 	}
+	if err := record.CheckManagedBridge(d.ExtraArgs); err != nil {
+		return nil, err
+	}
 	if d.NetworkMode != "bridge" {
 		if !resume {
 			a.stopPacketBridge(d.Name)
@@ -175,15 +178,19 @@ func (a *App) prepareManagedVMNetwork(ctx context.Context, name string, resume b
 	return releaseGuard, nil
 }
 
+// ARM-only installations have no reims-ctl. Always check the full driver inventory,
+// and additionally lock reims-ctl VMs whenever that runtime is installed.
 func (a *App) ensureNpcap(ctx context.Context, c networkControlClient, heldDirs ...string) error {
 	if packetbridge.Available() == nil {
 		return nil
 	}
-	release, _, err := lockNetworkVMs(ctx, c, heldDirs...)
-	if err != nil {
-		return err
+	if c != nil {
+		release, _, err := lockNetworkVMs(ctx, c, heldDirs...)
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
-	defer release()
 	checkIdle := func() error {
 		running, err := a.networkRunningVMs(ctx)
 		if err != nil {
@@ -256,12 +263,16 @@ func (a *App) InstallNpcap() (err error) {
 	if err := a.requireWritableDataRoot(); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(a.baseCtx(), 20*time.Minute)
+	defer cancel()
+	cfg := a.runtimeConfig()
+	if _, err := rt.ResolveActive(&cfg); errors.Is(err, rt.ErrNoActiveRuntime) {
+		return a.ensureNpcap(ctx, nil)
+	}
 	c, err := a.client()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(a.baseCtx(), 20*time.Minute)
-	defer cancel()
 	return a.ensureNpcap(ctx, c)
 }
 
@@ -292,7 +303,7 @@ func lockNetworkVMs(ctx context.Context, c networkControlClient, heldDirs ...str
 		}
 		if err == nil && !held[key(d.Directory)] {
 			var unlock func()
-			unlock, err = reims.LockVMOperation(d.Directory)
+			unlock, err = reims.LockVMDirectory(d.Directory)
 			if err == nil {
 				releases = append(releases, unlock)
 				held[key(d.Directory)] = true
@@ -375,6 +386,7 @@ func (a *App) networkRunningVMs(ctx context.Context) ([]string, error) {
 	return running, nil
 }
 
+// This preflight queries host resources, not a particular guest runtime.
 func (a *App) GetVMNetworkPlan(name, mode, uplink string) (result VMNetworkPlan, err error) {
 	defer a.localizeNetworkError(&err)
 	if mode != "bridge" && mode != "nat" && mode != "off" {
@@ -394,8 +406,8 @@ func (a *App) GetVMNetworkPlan(name, mode, uplink string) (result VMNetworkPlan,
 			return result, err
 		}
 	}
-	if _, err := a.client(); err != nil {
-		return result, err
+	if mode == "bridge" && !a.npcapPluginEnabled() {
+		return result, networkmsg.Error("plugin_disabled", nil)
 	}
 	result.NpcapInstalled = packetbridge.Available() == nil
 	result.RunningVMs = []string{}
@@ -580,6 +592,8 @@ func (a *App) preparePacketNetwork(ctx context.Context, c networkControlClient, 
 	var (
 		sockPath string
 		port     int
+		mac      string
+		err      error
 	)
 	if preserveExisting {
 		if err := requireExistingUnixNetwork(d); err != nil {
@@ -589,6 +603,10 @@ func (a *App) preparePacketNetwork(ctx context.Context, c networkControlClient, 
 		port = reims.PacketBridgePort(d.ExtraArgs)
 		if sockPath == "" && port == 0 {
 			return networkmsg.Error("packet_pending", nil)
+		}
+		mac, err = reims.SavedBridgeMAC(d.ExtraArgs)
+		if err != nil {
+			return err
 		}
 	} else {
 		sockPath = normalizeSocketPath(record.SocketPath)
@@ -615,9 +633,11 @@ func (a *App) preparePacketNetwork(ctx context.Context, c networkControlClient, 
 	if err != nil {
 		return err
 	}
-	mac, err := resolveVMNetworkMAC(ctx, c, d)
-	if err != nil {
-		return err
+	if !preserveExisting {
+		mac, err = resolveVMNetworkMAC(ctx, c, d)
+		if err != nil {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -646,10 +666,16 @@ func (a *App) registerExistingPacketBridges(ctx context.Context) {
 			continue
 		}
 		d, err := c.Show(ctx, vm.Name)
-		if err != nil || (reims.PacketBridgeSocket(d.ExtraArgs) == "" && reims.PacketBridgePort(d.ExtraArgs) == 0) {
+		if err != nil {
 			continue
 		}
 		record, err := reims.ReadNetworkRecord(d.Directory)
+		if err == nil {
+			err = record.CheckManagedBridge(d.ExtraArgs)
+		}
+		if err == nil && reims.PacketBridgeSocket(d.ExtraArgs) == "" && reims.PacketBridgePort(d.ExtraArgs) == 0 {
+			continue
+		}
 		if err == nil {
 			err = a.preparePacketNetwork(ctx, c, d, record, true)
 		}

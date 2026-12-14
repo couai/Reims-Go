@@ -17,7 +17,7 @@ import (
 
 func cmdVM(cfg *config.Config, loc i18n.Locale, args []string, viaWindow bool) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: reims-go vm <list|create|set|start|watch-install|stop|suspend|resume|discard-suspend|delete|eject|type|resize|compact|provision|autoinstall>")
+		return fmt.Errorf("usage: reims-go vm <list|create|import|set|start|watch-install|stop|suspend|resume|discard-suspend|delete|eject|type|resize|compact|provision|autoinstall>")
 	}
 	ctx := context.Background()
 
@@ -43,6 +43,8 @@ func cmdVM(cfg *config.Config, loc i18n.Locale, args []string, viaWindow bool) e
 		return errors.Join(printJSON(vms), err)
 	case "create":
 		return vmCreate(ctx, cfg, loc, args[1:], viaWindow)
+	case "import":
+		return vmImport(cfg, args[1:])
 	case "set":
 		return vmSet(ctx, cfg, args[1:])
 	case "start":
@@ -395,7 +397,9 @@ type stambhaVMFlag struct {
 	value  func() any
 }
 
+// Keep create and set symmetric; an explicitly empty uplink returns to NAT.
 func registerStambhaVMFlags(fs *flag.FlagSet, disk *string) map[string]stambhaVMFlag {
+	uplink := fs.String("bridge-uplink", "", "ARM IPSW VM: Npcap adapter GUID (empty for NAT)")
 	boot := fs.String("boot-volume", "", "Stambha boot folder containing EFI/stela/stela.cfg")
 	usb := fs.String("usb-image", "", "Stambha RAW boot image")
 	bus := fs.String("media-bus", "", "Stambha RAW boot image bus (usb or nvme)")
@@ -409,15 +413,16 @@ func registerStambhaVMFlags(fs *flag.FlagSet, disk *string) map[string]stambhaVM
 	headless := fs.Bool("headless", false, "Run Stambha without a display window")
 	args := fs.String("stela-args", "", "Additional Stambha options for a boot folder")
 	flags := map[string]stambhaVMFlag{
-		"boot-volume": {"boot_volume", func() any { return *boot }},
-		"usb-image":   {"usb_image", func() any { return *usb }},
-		"media-bus":   {"media_bus", func() any { return *bus }},
-		"disk":        {"raw_disk", func() any { return *disk }},
-		"raw-disk":    {"raw_disk", func() any { return *disk }},
-		"accelerator": {"accelerator", func() any { return *accelerator }},
-		"hosted-gpu":  {"hosted_gpu", func() any { return *hosted }},
-		"headless":    {"display", func() any { return !*headless }},
-		"stela-args":  {"stela_args", func() any { return *args }},
+		"bridge-uplink": {"bridge_uplink", func() any { return *uplink }},
+		"boot-volume":   {"boot_volume", func() any { return *boot }},
+		"usb-image":     {"usb_image", func() any { return *usb }},
+		"media-bus":     {"media_bus", func() any { return *bus }},
+		"disk":          {"raw_disk", func() any { return *disk }},
+		"raw-disk":      {"raw_disk", func() any { return *disk }},
+		"accelerator":   {"accelerator", func() any { return *accelerator }},
+		"hosted-gpu":    {"hosted_gpu", func() any { return *hosted }},
+		"headless":      {"display", func() any { return !*headless }},
+		"stela-args":    {"stela_args", func() any { return *args }},
 	}
 	if sharedDisk {
 		delete(flags, "disk")
