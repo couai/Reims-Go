@@ -125,6 +125,9 @@ func LockVMForStop(ctx context.Context, c *reims.Client, name string, force bool
 }
 
 func (p *Prep) checkSuspendRuntime(d reims.VMDetail) error {
+	if reims.IsWindowsRawDevicePath(d.DiskPath()) {
+		return errors.New(i18n.T(p.Client.Locale, "physical_disk.suspend"))
+	}
 	kind := strings.ToLower(d.Kind)
 	if !p.Runtime.Manifest.HasCapability("vm-suspend") || strings.Contains(kind, "arm64") || strings.Contains(kind, "aarch64") {
 		return i18n.NewCodedError(p.Client.Locale, "E_SUSPEND_UNSUPPORTED_RUNTIME", "err.suspend.unsupported_runtime", nil, nil)

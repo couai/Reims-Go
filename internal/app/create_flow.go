@@ -22,6 +22,14 @@ import (
 	"github.com/Nwflower/reims-go/internal/vmstart"
 )
 
+func (a *App) ListPhysicalInstallDisks() ([]host.RawDiskCandidate, error) {
+	c, err := a.client()
+	if err != nil {
+		return nil, err
+	}
+	return c.PhysicalInstallDisks()
+}
+
 func (a *App) createVMFlow(opts reims.CreateOpts, connectedDisplays func() []host.DisplayInfo) (err error) {
 	createCtx, releaseCreate, err := a.beginVMCreate()
 	if err != nil {
@@ -62,6 +70,12 @@ func (a *App) createVMFlow(opts reims.CreateOpts, connectedDisplays func() []hos
 		}
 	}
 	c := reims.NewClient(&cfgCopy, *active)
+	physical := host.IsWindowsWholeDiskPath(opts.Disk) || opts.PhysicalDiskID != ""
+	if physical {
+		if err := c.VerifyInstallDisk(opts.Disk, opts.PhysicalDiskID); err != nil {
+			return err
+		}
+	}
 	autoResolution := opts.AutoResolution != nil && *opts.AutoResolution && vmstart.SupportsAutoResolution(opts.Graphics)
 
 	// Always defer starting to StartVM so commit-memory checks, Win10 cold-reboot
@@ -283,7 +297,7 @@ func (a *App) createVMFlow(opts reims.CreateOpts, connectedDisplays func() []hos
 }
 
 func createInstallerTarget(opts reims.CreateOpts) (kind, version string) {
-	if strings.TrimSpace(opts.Disk) != "" || strings.TrimSpace(opts.Installer) != "" {
+	if (strings.TrimSpace(opts.Disk) != "" && !host.IsWindowsWholeDiskPath(opts.Disk)) || strings.TrimSpace(opts.Installer) != "" {
 		return "", ""
 	}
 	if opts.SourceMode == "disk" || opts.SourceMode == "installer" {

@@ -124,7 +124,7 @@ export const WizardSummaryStep: React.FC<Props> = ({
     ? `${gpuLabel(locale, opts.gpu, host)} · ${(opts.displays ?? 1) > 1 ? `${opts.displays} × ${resLabel}` : resLabel}`
     : tr('softwareGraphics')
 
-  const diskSummary = opts.source_mode !== 'disk'
+  const diskSummary = opts.physical_disk_id ? opts.disk : opts.source_mode !== 'disk'
     ? `${formatMemory(opts.disk_size ?? '128G')} · ${controllerLabel(opts.disk_controller ?? 'nvme')}`
     : `${tr(opts.disk_mode === 'in-place' ? 'diskModeInPlace' : 'diskModeCopy')} · ${controllerLabel(opts.disk_controller ?? 'nvme')}`
 
@@ -138,7 +138,7 @@ export const WizardSummaryStep: React.FC<Props> = ({
 
   const totalIssues = issues.length + provisionErrorCount
   const startLocked = !!autoInstaller && autoDraft.autoInstall
-  const provisionActive = autoDraft.enabled || (!!autoInstaller && autoDraft.autoInstall)
+  const provisionActive = (provisionSupported && autoDraft.enabled) || (!!autoInstaller && autoDraft.autoInstall)
 
   return (
     <div className="v2-wiz-stack">
@@ -268,8 +268,14 @@ export const WizardSummaryStep: React.FC<Props> = ({
         )}
       </section>
 
+      {opts.physical_disk_id && (
+        <div className="notice notice-error" role="alert">
+          <strong>{opts.disk}</strong> · {tr('physicalConfirm')}
+        </div>
+      )}
+
       {/* Collapsible Auto-install & Unattended Provisioning */}
-      {provisionSupported && (
+      {(provisionSupported || !!autoInstaller) && (
         <section className={`v2-wiz-provision-card${provisionErrorCount > 0 ? ' has-issue' : ''}`}>
           <button
             type="button"
@@ -313,28 +319,32 @@ export const WizardSummaryStep: React.FC<Props> = ({
                   )}
                 </>
               )}
-              <SetRow
-                title={tr('provisionToggle')}
-                desc={tr('provisionDesc')}
-                control={
-                  <Switch
-                    label={tr('provisionToggle')}
-                    checked={autoDraft.enabled}
-                    onChange={(enabled) => onAutoDraft({ ...autoDraft, enabled })}
+              {provisionSupported && (
+                <>
+                  <SetRow
+                    title={tr('provisionToggle')}
+                    desc={tr('provisionDesc')}
+                    control={
+                      <Switch
+                        label={tr('provisionToggle')}
+                        checked={autoDraft.enabled}
+                        onChange={(enabled) => onAutoDraft({ ...autoDraft, enabled })}
+                      />
+                    }
                   />
-                }
-              />
-              {autoDraft.enabled && (
-                <AutoInstallPreflightFields
-                  locale={locale}
-                  provider={autoInstaller}
-                  showPluginFields={!!autoInstaller && autoDraft.autoInstall}
-                  showOCRRow={false}
-                  showGuestToolsOption={true}
-                  guestLang={opts.guest_lang || 'zh-Hans:0'}
-                  draft={autoDraft}
-                  onChange={onAutoDraft}
-                />
+                  {autoDraft.enabled && (
+                    <AutoInstallPreflightFields
+                      locale={locale}
+                      provider={autoInstaller}
+                      showPluginFields={!!autoInstaller && autoDraft.autoInstall}
+                      showOCRRow={false}
+                      showGuestToolsOption={true}
+                      guestLang={opts.guest_lang || 'zh-Hans:0'}
+                      draft={autoDraft}
+                      onChange={onAutoDraft}
+                    />
+                  )}
+                </>
               )}
             </div>
           )}

@@ -85,6 +85,8 @@ func fileActualSize(_ string, fallback uint64) uint64 { return fallback }
 // Currently only Windows raw device passthrough is implemented.
 func ListRawPartitions(dataRoot string) ([]RawDiskCandidate, error) { return nil, nil }
 
+func ListPhysicalInstallDisks(dataRoot string) ([]RawDiskCandidate, error) { return nil, nil }
+
 // Drive is a disk a data folder could go on.
 type Drive struct {
 	Root       string  `json:"root"`

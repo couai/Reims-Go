@@ -4,7 +4,14 @@ import '../i18n/domains/wizard.gen'
 import '../i18n/domains/settings.gen'
 import type { ParsedAppError } from '../i18n'
 import { I18nKey, parseAppError, t } from '../i18n'
-import { AutoInstallDraftFields, defaultAutoInstallDraft, getAutoInstallFieldErrors, requiresAppleSLAConfirmation } from '../lib/autoInstallDraft'
+import {
+  AutoInstallDraftFields,
+  defaultAutoInstallDraft,
+  getAutoInstallFieldErrors,
+  requiresAppleSLAConfirmation,
+  supportsAutoInstallerForSource,
+  supportsOfflineProvisioningSource,
+} from '../lib/autoInstallDraft'
 import { AUTO_RESOLUTION_OPTION, initialWizardManualResolution, resolveEffectiveWizardOpts, selectWizardResolution, switchWizardGraphics, toggleWizardBorderless } from '../lib/displayResolution'
 import { driverRunnerReady, isMacOSDriver, STAMBHA_DRIVER_ID } from '../lib/endpoints'
 import { FullscreenDisplayPreset, fullscreenDisplayPresets, resolveAutoDisplayPreset, windowDisplayPresets } from '../lib/format'
@@ -254,6 +261,7 @@ export const CreateWizard: React.FC<Props> = ({
   const handleSelectSource = (mode: WizardSourceMode) => {
     set({
       source_mode: mode,
+      ...(opts.physical_disk_id ? { disk: '', disk_mode: 'copy', physical_disk_id: undefined } : {}),
       ...(mode === 'apple' ? { macos: 'tahoe' } : {}),
       ...(mode === 'offline' ? { macos: releases?.[0]?.version ?? opts.macos ?? '' } : {}),
       ...(!networkTouched ? { network: mode !== 'offline', network_mode: mode === 'offline' ? 'off' : 'nat', ssh_port: 0 } : {}),
@@ -261,8 +269,8 @@ export const CreateWizard: React.FC<Props> = ({
   }
 
   const macAutoInstaller = autoInstallers.find((p) => !p.guest_families?.length || p.guest_families.includes('macos'))
-  const provisionSupported = legacyDriver && (opts.source_mode === 'offline' || opts.source_mode === 'installer')
-  const autoInstallSupported = provisionSupported && !!macAutoInstaller
+  const provisionSupported = legacyDriver && !opts.physical_disk_id && supportsOfflineProvisioningSource(opts.source_mode, opts.installer)
+  const autoInstallSupported = legacyDriver && !opts.physical_disk_id && supportsAutoInstallerForSource(macAutoInstaller, opts.source_mode, opts.installer)
   const provisionActive = provisionSupported && autoDraft.enabled
   const autoInstallActive = autoInstallSupported && autoDraft.autoInstall
   const provisionErrorCount = provisionActive ? Object.keys(getAutoInstallFieldErrors(autoDraft)).length : 0
@@ -277,7 +285,9 @@ export const CreateWizard: React.FC<Props> = ({
   const submitCreate = (slaAccepted: boolean) => {
     if (createBlocked) return
     const payload = buildCreatePayload(effectiveOpts, captureSupported)
-    const savedDraft: WizardDraft = { opts: effectiveOpts, step: SUMMARY_STEP, manualResolution: manualResolutionPicked }
+    const retryOpts: CreateOpts = effectiveOpts.physical_disk_id
+      ? { ...effectiveOpts, disk: '', disk_mode: 'copy', physical_disk_id: undefined } : effectiveOpts
+    const savedDraft: WizardDraft = { opts: retryOpts, step: SUMMARY_STEP, manualResolution: manualResolutionPicked }
     const { finalPayload, autoInstall, provision } = buildSubmitRequests({
       payload, autoDraft, provisionActive, autoInstallActive, macAutoInstaller, activeDriverID: activeDriver?.id, slaAccepted,
     })

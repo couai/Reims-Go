@@ -19,10 +19,10 @@ import (
 
 var _ driver.SuspendDriver = (*ReimsMacOSDriver)(nil)
 
-func (d *ReimsMacOSDriver) vmCapabilities(active rt.Installed, kind string) []string {
+func (d *ReimsMacOSDriver) vmCapabilities(active rt.Installed, kind string, rawDisk bool) []string {
 	caps := d.Capabilities()
 	low := strings.ToLower(kind)
-	if active.Manifest.HasCapability("vm-suspend") && !strings.Contains(low, "arm64") && !strings.Contains(low, "aarch64") {
+	if !rawDisk && active.Manifest.HasCapability("vm-suspend") && !strings.Contains(low, "arm64") && !strings.Contains(low, "aarch64") {
 		caps = append(caps, driver.CapSuspend)
 	}
 	return caps
@@ -95,6 +95,11 @@ func (d *ReimsMacOSDriver) resumeWithHost(ctx context.Context, req driver.Resume
 }
 
 func (d *ReimsMacOSDriver) resumeLocked(ctx context.Context, c *reims.Client, active rt.Installed, cur reims.VMDetail, extraEnv []string, stdout, stderr io.Writer, inspect func(string) host.Report) (driver.StartResult, error) {
+	releaseDevices, err := c.PrepareDevices(ctx, cur)
+	if err != nil {
+		return driver.StartResult{}, err
+	}
+	defer releaseDevices()
 	if d.opts.PrepareNetwork != nil {
 		releaseNet, err := d.opts.PrepareNetwork(ctx, cur.Name, true)
 		if err != nil {
