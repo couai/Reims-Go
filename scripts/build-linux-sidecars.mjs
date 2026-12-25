@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Builds standalone Windows x64 L3 Sidecar plugin packages for WSL
- * (reims.driver.wsl) and Linux VMM (reims.driver.linux-vmm) without
- * launching any VM.
+ * (reims.driver.wsl), Linux VMM (reims.driver.linux-vmm), and Android
+ * (reims.driver.android) without launching any VM.
  *
  * Usage:
  *   node scripts/build-linux-sidecars.mjs [--out <dir>] [--vmm-exe <path> [--gpu-dll-dir <dir>]]
@@ -11,12 +11,13 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveStorageRoot, runsPath } from './debug/paths.mjs'
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(scriptDir, '..')
 
 const args = process.argv.slice(2)
-let outDir = path.join(repoRoot, '.debug', 'linux-sidecars')
+let outDir = runsPath(resolveStorageRoot(), 'linux-sidecars')
 let vmmExe = ''
 let gpuDllDir = ''
 

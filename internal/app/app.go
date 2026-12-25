@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Nwflower/reims-go/internal/cli"
+	"github.com/Nwflower/reims-go/internal/appwindow"
 	"github.com/Nwflower/reims-go/internal/config"
 	"github.com/Nwflower/reims-go/internal/dataroot"
 	"github.com/Nwflower/reims-go/internal/driver"
@@ -132,7 +132,7 @@ type Lifecycle struct {
 	OnResume               func()
 }
 
-func New(trayIcon []byte, launch cli.WindowArgs) (*App, Lifecycle) {
+func New(trayIcon []byte, launch appwindow.WindowArgs) (*App, Lifecycle) {
 	i18n.SetDetailRedactor(host.RedactText)
 	cfg, needsSetup, err := config.Resolve()
 	launchPrevDataRoot := ""
@@ -324,6 +324,7 @@ func (a *App) shutdown(ctx context.Context) {
 	a.display.fullscreenHotkey.Close()
 	a.display.aspectLock.Close()
 	a.shutdownPlugins()
+	a.hostAPI.closeFallbackComputerUse()
 	a.closePacketBridges()
 	a.mu.Lock()
 	gt := a.guestTools

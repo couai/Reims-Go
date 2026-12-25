@@ -7,6 +7,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: pr-model-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   model-declaration:
     runs-on: ubuntu-latest
