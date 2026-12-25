@@ -140,7 +140,16 @@ async function main(args) {
       await lint()
       await front('test')
       await front('typecheck')
-      const flags = profile === 'release' ? ['-count=1', '-shuffle=on', '-tags=desktop,production'] : []
+      if (!fs.existsSync(path.join(frontend, 'dist', 'index.html'))) {
+        await front('bundle')
+      }
+      const tags = []
+      if (profile === 'release') tags.push('desktop', 'production')
+      if (process.platform === 'linux') tags.push('webkit2_41')
+      const flags = [
+        ...(profile === 'release' ? ['-count=1', '-shuffle=on'] : []),
+        ...(tags.length > 0 ? [`-tags=${tags.join(',')}`] : []),
+      ]
       await go(goTrees, ['-vet=all', ...flags])
       await tooling()
       await automation()
